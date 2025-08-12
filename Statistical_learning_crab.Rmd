@@ -1,0 +1,785 @@
+---
+title: "Crab Age Prediction"
+output: html_document
+date: "2025-07-15"
+---
+
+### THE DATASET
+
+The Crab Age Prediction dataset contains 3,894 observations of crabs, each described by nine physical measurements—length, diameter, height, total weight, shucked weight, viscera weight, shell weight—and a categorical sex variable. It’s designed for regression analysis, using these clean, numeric features (no missing values) to predict each crab’s age in years. By accurately estimating crab age, farmers can optimize harvesting times to maximize growth yields and profitability in commercial crab farming.
+
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)   
+library(rsample)   
+library(gridExtra)   
+library(GGally)     
+library(isotree)    
+library(car)       
+library(caret)      
+library(corrplot)   
+library(tidymodels)
+library(vip)
+library(dials)
+library(dplyr)
+library(tidymodels)
+library(earth)
+library(scales) 
+library(knitr)
+```
+
+```{r}
+data <- read.csv('CrabAgePrediction.csv')
+summary(data)
+colSums(is.na(data))
+```
+From the dataset summary, we can see that there are no missing values and that the variables are defined on different scales.
+\n
+Now I perform univariate analysis of the data, by splitting the set in training and validation set.
+```{r}
+set.seed(123) 
+split <- initial_split(data, prop = 0.8)
+
+train <- training(split)
+test <- testing(split)
+
+folds <- vfold_cv(train, v = 5)
+```
+
+```{r warning=FALSE}
+
+num_cols <- test %>% select(where(is.numeric)) %>% names()
+test_lng <- test %>%
+  pivot_longer(
+    cols      = all_of(num_cols),
+    names_to  = "feature",
+    values_to = "value"
+  )
+
+ggplot(test_lng, aes(x = value)) +
+  geom_histogram(aes(y = ..density..),
+                 bins = 30, fill = "steelblue", alpha = 0.6) +
+  geom_density(linewidth = 0.5, color = "darkred") +
+  facet_wrap(~ feature, scales = "free", ncol = 4) +
+  labs(x = NULL, y = "Density") +
+  theme_minimal() +
+  theme(
+    strip.text   = element_text(size = 9),
+    plot.title   = element_text(size = 12, face = "bold", hjust = 0.5)
+  ) +
+  ggtitle("Distribuzioni univariate (test set)")
+
+ggplot(test_lng, aes(x = feature, y = value)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6) +
+  coord_flip() +                          
+  labs(x = NULL, y = NULL) +
+  theme_minimal() +
+  theme(
+    axis.text.y  = element_text(size = 8),
+    strip.text   = element_text(size = 9)
+  ) +
+  facet_wrap(~ feature, scales = "free", ncol = 2) +
+  ggtitle("Boxplot per ciascuna variabile")
+```
+Now we perform a count to understend how is distributed the cathegorical variable Sex, then to computer univariate statistics with respect to the variable Sex
+```{r}
+tab <- table(test$Sex)
+data.frame(
+  Sex        = names(tab),
+  Count      = as.integer(tab),
+  Percentage = round(100 * as.numeric(tab) / sum(tab), 1)
+)
+```
+
+```{r}
+ggplot(test_lng, aes(x = value, fill = Sex)) +
+  geom_histogram(aes(y = ..density..),
+                 bins     = 30,
+                 position = "identity",
+                 alpha    = 0.4) +
+  geom_density(aes(color = Sex),
+               alpha     = 0.4,
+               linewidth = 0.5) +
+  facet_wrap(~ feature, scales = "free", ncol = 4) +
+  labs(
+    title = "Distribuzioni univariate per Sex (test set)",
+    x     = NULL, 
+    y     = "Density"
+  ) +
+  theme_minimal() +
+  theme(
+    strip.text      = element_text(size = 9),
+    plot.title      = element_text(size = 12, face = "bold", hjust = 0.5),
+    legend.position = "top"
+  )
+
+ggplot(test_lng, aes(x = Sex, y = value, fill = Sex)) +
+  geom_boxplot(alpha = 0.6, outlier.size = 1) +
+  facet_wrap(~ feature, scales = "free_y", ncol = 2) +
+  labs(
+    title = "Boxplot per Sex (test set)",
+    x     = "Sex", 
+    y     = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    strip.text      = element_text(size = 10),
+    plot.title      = element_text(size = 12, face = "bold", hjust = 0.5),
+    legend.position = "none"
+  )
+
+```
+We can see how the distributions of F and M are more similar with respect to the ones for I.
+
+## Correlation Matrix
+From the correlation matrix we can see that our variables have i really high correlation
+```{r}
+X = data[ , - 9 ]
+X = X[,-1]
+
+corrplot(cor(X), method='color')
+corrplot(cor(X), method='number')
+```
+
+## Standardization of numeric covariates:
+
+1. Compute train means and standard deviations
+2. Scale train set: (x - mean) / sd
+3. Scale test set using train’s parameters
+
+```{r}
+num_cols   <- train %>% select(where(is.numeric)) %>% names()
+response   <- "Age"
+
+train_means <- train %>% summarise(across(all_of(num_cols), mean)) %>% unlist()
+train_sds   <- train %>% summarise(across(all_of(num_cols), sd))   %>% unlist()
+
+scale_train <- train %>%
+  mutate(across(all_of(num_cols),
+                ~ (.x - train_means[cur_column()]) / train_sds[cur_column()]))
+scale_test <- test %>%
+  mutate(across(all_of(num_cols),
+                ~ (.x - train_means[cur_column()]) / train_sds[cur_column()]))
+```
+
+## Isolation Forest 
+
+Now we apply Isolation Forest to keep the 90% “most normal” points
+
+```{r warning=FALSE }
+
+iso_model <- isolation.forest(
+  scale_train %>% select(-all_of(response), -Sex),  
+  ntrees = 300
+)
+
+iso_score <- predict(iso_model,
+                     scale_train %>% select(-all_of(response), -Sex),
+                     type = "score")
+
+
+threshold    <- quantile(iso_score, 0.90)
+keep_indices <- iso_score <= threshold
+
+train_clean   <- scale_train[keep_indices, ]
+train_removed <- scale_train[!keep_indices, ]
+
+out_stats <- tibble(
+  Status = c("Kept", "Removed"),
+  Count  = c(sum(keep_indices), sum(!keep_indices))
+)
+
+ggplot(out_stats, aes(x = Status, y = Count, fill = Status)) +
+  geom_col(alpha = 0.7) +
+  geom_text(aes(label = Count), vjust = -0.5) +
+  labs(
+    title = "Number of Observations Kept vs. Removed\n(Isolation Forest)",
+    x     = NULL,
+    y     = "Row Count"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+## VIF
+We compute VIF to remove the most correlated variables
+
+```{r}
+response    <- "Age"
+predictors  <- setdiff(names(train_clean), response)
+
+# VIF (modello lineare fittizio)
+lm_vif   <- lm(reformulate(predictors, response), data = train_clean)
+vif_vals <- vif(lm_vif)
+
+high_vif <- names(vif_vals[vif_vals > 10])
+
+num_pred  <- train_clean %>% select(where(is.numeric), -Age) %>% names()
+corr_mat  <- cor(train_clean[num_pred], use = "pairwise.complete.obs")
+high_corr <- findCorrelation(corr_mat, cutoff = 0.95,
+                             names = TRUE, exact = TRUE)
+
+cols_drop <- union(high_vif, high_corr)
+
+train_final <- train_clean %>% select(-all_of(cols_drop))
+test_final  <- scale_test  %>% select(-all_of(cols_drop))  # stesso trimming
+
+corrplot(cor(train_final %>% select(where(is.numeric), -Age)),
+         method = "number", tl.cex = .6) #“circle”, “square”, “ellipse”, “number”, “shade”, “color”, “pie”
+```
+
+After the cleaning of our data we obtained:
+```{r}
+cat("Total number of row after the cleaning:", nrow(train_final), "\n")
+cat("Predictors:", setdiff(predictors, cols_drop), "\n")
+```
+
+## Random Forest
+
+Now we perform Random Forest on 3 different dataset in order to compare them:
+
+1- the first one uses the dataset train_clean to train the model. 
+
+```{r Random Forest su train_clean, warning=FALSE}
+rf_spec <- 
+  rand_forest(
+    mtry   = tune(),
+    trees  = 1000,
+    min_n  = tune()
+  ) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("regression")
+
+rf_rec <- 
+  recipe(Age ~ ., data = train_clean) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_center(all_numeric_predictors()) %>%
+  step_scale(all_numeric_predictors())
+
+rf_wf <- 
+  workflow() %>%
+  add_model(rf_spec) %>%
+  add_recipe(rf_rec)
+
+rf_folds <- vfold_cv(train_clean, v = 5)
+rf_params <- parameters(rf_spec) %>% finalize(train_clean)
+rf_grid   <- grid_regular(rf_params, levels = 4)
+
+# 3. Grid search
+suppressMessages({
+  rf_tune <- tune_grid(
+    rf_wf,
+    resamples = rf_folds,
+    grid      = rf_grid,
+    metrics   = metric_set(rmse, rsq),
+    control   = control_grid(save_pred = TRUE, verbose = FALSE)
+  )
+})
+
+best_rf       <- select_best(rf_tune, metric = "rmse")
+final_rf_fit  <- finalize_workflow(rf_wf, best_rf) %>%
+                 fit(data = train_clean)
+
+cat(" Best Hyperparameters \n")
+print(best_rf)
+
+train_preds   <- predict(final_rf_fit, new_data = train_clean) %>%
+                 bind_cols(train_clean)
+train_metrics_1 <- train_preds %>%
+                 metrics(truth    = Age,
+                         estimate = .pred)
+
+test_preds    <- predict(final_rf_fit, new_data = scale_test) %>%
+                 bind_cols(scale_test)
+test_metrics_1  <- test_preds %>%
+                 metrics(truth    = Age,
+                         estimate = .pred)
+
+cat("=== Training Metrics \n")
+print(train_metrics_1)
+
+cat("\n=== Test Metrics \n")
+print(test_metrics_1)
+```
+```{r}
+final_model_1 <- extract_fit_engine(final_rf_fit)
+
+vip(final_model_1, geom = "point", horizontal = FALSE) +
+  ggtitle("Decision Tree Feature Importance") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+
+2- the second one uses the dataset train_final to train the model. This is the dataset where the variables vith higher VIF was removed
+```{r Random Forest to train_final, warning=FALSE}
+rf_spec <- 
+  rand_forest(
+    mtry   = tune(),
+    trees  = 1000,
+    min_n  = tune()
+  ) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("regression")
+
+rf_rec <- 
+  recipe(Age ~ ., data = train_final) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_center(all_numeric_predictors()) %>%
+  step_scale(all_numeric_predictors())
+
+rf_wf <- 
+  workflow() %>%
+  add_model(rf_spec) %>%
+  add_recipe(rf_rec)
+
+rf_folds <- vfold_cv(train_final, v = 5)
+rf_params <- parameters(rf_spec) %>% finalize(train_final)
+rf_grid   <- grid_regular(rf_params, levels = 4)
+
+# Grid search 
+suppressMessages({rf_tune <- tune_grid(
+  rf_wf,
+  resamples = rf_folds,
+  grid      = rf_grid,
+  metrics   = metric_set(yardstick::rmse, rsq),
+  control   = control_grid(save_pred = TRUE, verbose = TRUE)
+)
+})
+best_rf       <- select_best(rf_tune, metric = "rmse")
+final_rf_fit  <- finalize_workflow(rf_wf, best_rf) %>%
+                 fit(data = train_clean)
+
+
+train_preds   <- predict(final_rf_fit, new_data = train_clean) %>%
+                 bind_cols(train_clean)
+train_metrics_2 <- train_preds %>%
+                 metrics(truth    = Age,
+                         estimate = .pred)
+
+test_preds    <- predict(final_rf_fit, new_data = test_final) %>%
+                 bind_cols(test_final)
+test_metrics_2  <- test_preds %>%
+                 metrics(truth    = Age,
+                         estimate = .pred)
+
+cat("=== Training Metrics ===\n")
+print(train_metrics_2)
+
+cat("\n=== Test Metrics ===\n")
+print(test_metrics_2)
+```
+
+```{r}
+final_model_2 <- extract_fit_engine(final_rf_fit)
+
+vip(final_model_2, geom = "point", horizontal = FALSE) +
+  ggtitle("Decision Tree Feature Importance") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+
+```{r}
+train_MF <- subset(train_clean, Sex != "I")
+test_MF <- subset(scale_test, Sex != "I")
+```
+
+3- the third one uses the dataset train_MF to train the model. This dataset was filtering excluding the variables with Sex=I.
+```{r Random Forest to train_MF, warning=FALSE}
+rf_spec <- 
+  rand_forest(
+    mtry   = tune(),
+    trees  = 1000,
+    min_n  = tune()
+  ) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("regression")
+
+rf_rec <- 
+  recipe(Age ~ ., data = train_MF) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_center(all_numeric_predictors()) %>%
+  step_scale(all_numeric_predictors())
+
+rf_wf <- 
+  workflow() %>%
+  add_model(rf_spec) %>%
+  add_recipe(rf_rec)
+
+
+rf_folds <- vfold_cv(train_MF, v = 5)
+
+rf_params <- parameters(rf_spec) %>% finalize(train_MF)
+rf_grid   <- grid_regular(rf_params, levels = 4)
+
+# Grid search 
+suppressMessages({
+  rf_tune <- tune_grid(
+    rf_wf,
+    resamples = rf_folds,
+    grid      = rf_grid,
+    metrics   = metric_set(yardstick::rmse, rsq),
+    control   = control_grid(save_pred = TRUE, verbose = FALSE)
+  )
+})
+best_rf       <- select_best(rf_tune, metric = "rmse")
+final_rf_fit  <- finalize_workflow(rf_wf, best_rf) %>%
+                 fit(data = train_MF)
+
+train_preds   <- predict(final_rf_fit, new_data = train_MF) %>%
+                 bind_cols(train_MF)
+train_metrics_3 <- train_preds %>%
+                 metrics(truth    = Age,
+                         estimate = .pred)
+
+test_preds    <- predict(final_rf_fit, new_data = test_MF) %>%
+                 bind_cols(test_MF)
+test_metrics_3  <- test_preds %>%
+                 metrics(truth    = Age,
+                         estimate = .pred)
+
+cat("=== Training Metrics ===\n")
+print(train_metrics_3)
+cat("\n=== Test Metrics ===\n")
+print(test_metrics_3)
+```
+
+```{r}
+final_model_3 <- extract_fit_engine(final_rf_fit)
+
+vip(final_model_3, geom = "point", horizontal = FALSE) +
+  ggtitle("Decision Tree Feature Importance") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+
+Summary of random forest:
+```{r echo=FALSE, warning=FALSE}
+
+train_tbl <- bind_rows(
+  train_metrics_1 %>% mutate(Model = "Model1"),
+  train_metrics_2 %>% mutate(Model = "Model2"),
+  train_metrics_3 %>% mutate(Model = "Model3")
+)
+
+test_tbl <- bind_rows(
+  test_metrics_1  %>% mutate(Model = "Model1"),
+  test_metrics_2  %>% mutate(Model = "Model2"),
+  test_metrics_3  %>% mutate(Model = "Model3")
+)
+
+train_wide <- train_tbl %>%
+  select(Model, .metric, .estimate) %>%
+  pivot_wider(
+    names_from  = Model,
+    values_from = .estimate,
+    names_prefix = "Train_"
+  )
+
+test_wide <- test_tbl %>%
+  select(Model, .metric, .estimate) %>%
+  pivot_wider(
+    names_from  = Model,
+    values_from = .estimate,
+    names_prefix = "Test_"
+  )
+
+# 3) Unisci train_wide e test_wide sul nome della metrica
+results_wide <- train_wide %>%
+  left_join(test_wide, by = ".metric") %>%
+  rename(Metric = .metric)
+
+# 4) Stampa la tabella
+kable(
+  results_wide,
+  digits = 4,
+  caption = "Metriche (Train vs Test) per ogni modello"
+)
+
+```
+
+From this table we can see that the best model is the one based on train_clean, the one where only Isolation forest and scale are applied. The second model probably remove too many information as the third one. So for the next models we going on using only train_clean dataset to train the models.
+
+
+## Ridge Regression
+```{r , warning=FALSE}
+
+base_rec <- 
+  recipe(Age ~ ., data = train_clean) %>% 
+  step_dummy(all_nominal_predictors()) %>%  
+  step_zv(all_predictors()) %>%             
+  step_normalize(all_numeric_predictors())   
+
+ridge_lasso_folds <- vfold_cv(train_clean, v = 5)
+
+
+pen_grid <- tibble(penalty = 10 ^ seq(-4, 2, length.out = 30))
+
+ridge_spec <- 
+  linear_reg(penalty = tune(), mixture = 0) %>%   # mixture 0 = ridge
+  set_engine("glmnet")
+
+ridge_wf <- workflow() %>% 
+  add_model(ridge_spec) %>% 
+  add_recipe(base_rec)
+
+ridge_tune <- tune_grid(
+  ridge_wf,
+  resamples = ridge_lasso_folds,
+  grid      = pen_grid,
+  metrics   = metric_set(yardstick::rmse, yardstick::rsq),
+  control   = control_grid(save_pred = TRUE, verbose = FALSE)
+)
+
+best_ridge <- select_best(ridge_tune, metric = "rmse")
+final_ridge <- finalize_workflow(ridge_wf, best_ridge) %>% 
+               fit(data = train_clean)
+
+lasso_spec <- 
+  linear_reg(penalty = tune(), mixture = 1) %>%   # mixture 1 = lasso
+  set_engine("glmnet")
+
+lasso_wf <- workflow() %>% 
+  add_model(lasso_spec) %>% 
+  add_recipe(base_rec)
+
+lasso_tune <- tune_grid(
+  lasso_wf,
+  resamples = ridge_lasso_folds,
+  grid      = pen_grid,
+  metrics   = metric_set(yardstick::rmse, yardstick::rsq),
+  control   = control_grid(save_pred = TRUE)
+)
+
+best_lasso <- select_best(lasso_tune, metric = "rmse")
+final_lasso <- finalize_workflow(lasso_wf, best_lasso) %>% 
+               fit(data = train_clean)
+
+eval_model <- function(model_fit, data_train, data_test) {
+  list(
+    train = predict(model_fit, new_data = data_train) %>% 
+            bind_cols(data_train) %>% 
+            metrics(truth = Age, estimate = .pred),
+    test  = predict(model_fit, new_data = data_test) %>% 
+            bind_cols(data_test)  %>% 
+            metrics(truth = Age, estimate = .pred)
+  )
+}
+
+ridge_metrics <- eval_model(final_ridge, train_clean, scale_test)
+lasso_metrics <- eval_model(final_lasso, train_clean, scale_test)
+
+cat("=== Ridge regression ===\n")
+print(ridge_metrics$train)
+print(ridge_metrics$test)
+
+cat("\n=== Lasso regression ===\n")
+print(lasso_metrics$train)
+print(lasso_metrics$test)
+```
+
+## Gradient Boosting
+
+```{r, warning=FALSE}
+
+xgb_spec <- 
+  boost_tree(
+    trees          = tune(),        # number of boosting rounds
+    tree_depth     = tune(),        # max depth
+    learn_rate     = tune(),        # η
+    loss_reduction = tune(),        # γ
+    sample_size    = tune(),        # subsample fraction
+    min_n          = tune()         # min child weight
+  ) %>%
+  set_engine("xgboost") %>%
+  set_mode("regression")
+
+xgb_rec <- 
+  recipe(Age ~ ., data = train_clean) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+
+xgb_wf <- workflow() %>%
+  add_model(xgb_spec) %>%
+  add_recipe(xgb_rec)
+
+xgb_params <- parameters(xgb_spec) %>%
+  update(
+    trees          = trees(range = c(500, 1500)),
+    tree_depth     = tree_depth(range = c(1, 10)),
+    learn_rate     = learn_rate(range = c(1e-4, 0.3)),
+    loss_reduction = loss_reduction(range = c(0, 5)),
+    sample_size    = sample_prop(range = c(0.5, 1)),
+    min_n          = min_n(range = c(2, 40))
+  ) %>%
+  finalize(train_clean)  # fix any data-dependent defaults
+
+xgb_grid <- grid_latin_hypercube(xgb_params, size = 40)
+
+xgb_folds <- vfold_cv(train_clean, v = 5)
+
+suppressMessages({
+  xgb_tune <- tune_grid(
+    xgb_wf,
+    resamples = xgb_folds,
+    grid      = xgb_grid,
+    metrics   = metric_set(rmse, rsq),
+    control   = control_grid(save_pred = TRUE, verbose = TRUE)
+  )
+})
+
+best_xgb      <- select_best(xgb_tune,metric = "rmse")
+final_xgb_wf  <- finalize_workflow(xgb_wf, best_xgb)
+final_xgb_fit <- fit(final_xgb_wf, data = train_clean)
+
+
+train_preds <- predict(final_xgb_fit, new_data = train_clean) %>%
+               bind_cols(train_clean)
+test_preds  <- predict(final_xgb_fit, new_data = scale_test) %>%
+               bind_cols(scale_test)
+
+cat("=== Training Metrics ===\n")
+train_preds %>% metrics(truth = Age, estimate = .pred) %>% print()
+cat("\n=== Test Metrics ===\n")
+test_preds  %>% metrics(truth = Age, estimate = .pred) %>% print()
+```
+
+## MARS
+
+```{r, warning=FALSE}
+
+mars_spec <- 
+  mars(
+    num_terms   = tune(),   # number of spline basis functions
+    prod_degree = tune()    # interaction degree
+  ) %>%
+  set_engine("earth") %>%
+  set_mode("regression")
+
+mars_rec <- 
+  recipe(Age ~ ., data = train_clean) %>%
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+  step_normalize(all_numeric_predictors())
+
+mars_wf    <- workflow() %>% 
+               add_model(mars_spec) %>% 
+               add_recipe(mars_rec)
+
+mars_folds <- vfold_cv(train_clean, v = 5)
+
+mars_params <- parameters(mars_spec) %>%
+  update(
+    num_terms   = num_terms(range = c(5, 50)),
+    prod_degree = prod_degree(range = c(1, 2))
+  ) %>%
+  finalize(train_clean)
+
+mars_grid <- grid_latin_hypercube(mars_params, size = 20)
+
+suppressMessages({
+mars_tune <- tune_grid(
+  mars_wf,
+  resamples = mars_folds,
+  grid      = mars_grid,
+  metrics   = metric_set(rmse, rsq),
+  control   = control_grid(save_pred = TRUE, verbose = TRUE)
+)
+})
+
+best_mars  <- select_best(mars_tune, metric = "rmse")
+final_mars <- finalize_workflow(mars_wf, best_mars) %>%
+              fit(data = train_clean)
+
+train_preds <- predict(final_mars, new_data = train_clean) %>% bind_cols(train_clean)
+test_preds  <- predict(final_mars, new_data = scale_test)  %>% bind_cols(scale_test)
+
+cat("=== Training Metrics ===\n")
+train_preds %>% metrics(truth = Age, estimate = .pred) %>% print()
+
+cat("\n=== Test Metrics ===\n")
+test_preds  %>% metrics(truth = Age, estimate = .pred) %>% print()
+```
+
+```{r, warning=FALSE}
+num_cols <- train_clean %>% select(where(is.numeric), -Age) %>% names()
+pca_obj  <- prcomp(train_clean[, num_cols], center = TRUE, scale. = TRUE)
+
+var_expl <- pca_obj$sdev^2
+var_df   <- tibble(
+  PC      = factor(seq_along(var_expl)),
+  Variance= var_expl,
+  CumProp = cumsum(var_expl) / sum(var_expl)
+)
+
+ggplot(var_df, aes(PC, Variance)) +
+  geom_col(fill = "steelblue") +
+  geom_line(aes(y = CumProp * max(Variance)), colour = "red") +
+  geom_point(aes(y = CumProp * max(Variance)), colour = "red") +
+  labs(title = "PCA scree plot",
+       y = "Eigenvalue",
+       x = "Principal component") +
+  scale_y_continuous(sec.axis = sec_axis(~ . / max(var_df$Variance),
+                                         labels = percent_format(accuracy = 1),
+                                         name   = "Cumulative %")) +
+  theme_minimal()
+
+load1 <- tibble(Variable = num_cols,
+                Loading  = pca_obj$rotation[, 1]) %>%
+         arrange(desc(abs(Loading)))
+
+ggplot(load1, aes(reorder(Variable, abs(Loading)), Loading)) +
+  geom_col(fill = "orchid") +
+  coord_flip() +
+  labs(title = "PC1 loadings (absolute size order)",
+       x = NULL, y = "Loading value") +
+  theme_minimal()
+
+```
+
+```{r, warning=FALSE}
+
+pcr_spec <- linear_reg() %>% set_engine("lm")
+
+pcr_rec  <- recipe(Age ~ ., data = train_clean) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_pca(all_predictors(),
+           num_comp = tune())
+
+pcr_wf   <- workflow() %>% add_recipe(pcr_rec) %>% add_model(pcr_spec)
+
+set.seed(123)
+pcr_folds <- vfold_cv(train_clean, v = 5)
+
+pcr_grid <- tibble(num_comp = 1:min(12, length(num_cols)))
+
+suppressMessages({
+pcr_tune <- tune_grid(
+  pcr_wf,
+  resamples = pcr_folds,
+  grid      = pcr_grid,
+  metrics   = metric_set(rmse, rsq),
+  control   = control_grid(save_pred = TRUE, verbose = FALSE)
+)
+})
+best_pcr   <- select_best(pcr_tune, metric = "rmse")
+final_pcr  <- finalize_workflow(pcr_wf, best_pcr) %>% fit(data = train_clean)
+
+pcr_train <- predict(final_pcr, train_clean) %>% bind_cols(train_clean) %>%
+             metrics(truth = Age, estimate = .pred)
+pcr_test  <- predict(final_pcr, scale_test)  %>% bind_cols(scale_test)  %>%
+             metrics(truth = Age, estimate = .pred)
+
+cat("---PCR (", best_pcr$num_comp, " PCs) ---\n", sep = "")
+print(pcr_train); cat("\n"); print(pcr_test)
+```
+
+
+```{r, warning=FALSE}
+sd_train <- sd(train_clean$Age)
+sd_test  <- sd(scale_test$Age)
+
+cat("SD of Age in train_clean:", round(sd_train, 4), "\n")
+cat("SD of Age in scale_test: ", round(sd_test,  4), "\n")
+```
+
+This result explain why in some models the rmse predicted on test is slightly better than the one predicted over train. Since in the train test I've applied isolation forest.
